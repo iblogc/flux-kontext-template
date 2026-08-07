@@ -5,138 +5,13 @@ import { authOptions } from '@/lib/auth';
 import { consumeCreditsForImageGeneration, checkUserCredits } from '@/lib/services/credits';
 import { prisma } from '@/lib/database';
 import { checkPromptSafety, checkImageSafety } from '@/lib/content-safety/safe-mode';
-
-// Turnstile验证函数 - 优化版本
-async function verifyTurnstileToken(token: string, clientIP: string): Promise<boolean> {
-  const secretKey = process.env.TURNSTILE_SECRET_KEY;
-  if (!secretKey) {
-    console.error("❌ Turnstile secret key not configured");
-    return false;
-  }
-
-  console.log(`🔑 Starting Turnstile token verification (first 10 chars): ${token.substring(0, 10)}...`);
-
-  // 添加重试机制和更宽松的验证
-  const maxRetries = 3; // 增加重试次数
-  let lastError: any = null;
-
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      const formData = new FormData();
-      formData.append("secret", secretKey);
-      formData.append("response", token);
-      
-      // 只有在IP不是unknown时才添加
-      if (clientIP && clientIP !== "unknown" && clientIP !== "127.0.0.1") {
-        formData.append("remoteip", clientIP);
-        console.log(`🌐 Adding client IP: ${clientIP} (attempt ${attempt}/${maxRetries})`);
-      } else {
-        console.log(`🌐 Skipping IP verification (IP: ${clientIP}) (attempt ${attempt}/${maxRetries})`);
-      }
-
-      console.log(`🚀 Sending Turnstile verification request... (attempt ${attempt}/${maxRetries})`);
-      const verifyResponse = await fetch(
-        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-        {
-          method: "POST",
-          body: formData,
-          headers: {
-            'User-Agent': 'FluxKontext/1.0'
-          },
-          // 增加超时时间
-          signal: AbortSignal.timeout(15000) // 15秒超时
-        }
-      );
-
-      if (!verifyResponse.ok) {
-        const errorMsg = `❌ Turnstile API response error: ${verifyResponse.status} ${verifyResponse.statusText}`;
-        console.error(errorMsg);
-        lastError = new Error(errorMsg);
-        
-        // 如果是服务器错误，尝试重试
-        if (verifyResponse.status >= 500 && attempt < maxRetries) {
-          console.log(`⏳ Server error, retrying after ${2000 * attempt}ms...`);
-          await new Promise(resolve => setTimeout(resolve, 2000 * attempt));
-          continue;
-        }
-        
-        // 如果是客户端错误，可能是token问题，但仍然重试一次
-        if (verifyResponse.status >= 400 && verifyResponse.status < 500 && attempt < maxRetries) {
-          console.log(`⏳ Client error, retrying after ${1000 * attempt}ms...`);
-          await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
-          continue;
-        }
-        
-        return false;
-      }
-
-      const result = await verifyResponse.json();
-      console.log(`📋 Turnstile verification response (attempt ${attempt}):`, {
-        success: result.success,
-        'error-codes': result['error-codes'],
-        challenge_ts: result.challenge_ts,
-        hostname: result.hostname,
-        action: result.action
-      });
-
-      // 成功验证
-      if (result.success === true) {
-        console.log(`✅ Turnstile verification successful (attempt ${attempt})`);
-        return true;
-      }
-
-      // 处理验证失败
-      if (result['error-codes']) {
-        const errorCodes = result['error-codes'];
-        console.warn(`⚠️ Turnstile verification failed, error codes:`, errorCodes);
-        
-        // 检查是否是可重试的错误
-        const retryableErrors = [
-          'timeout-or-duplicate', 
-          'internal-error',
-          'invalid-input-response', // 有时token格式问题可以重试
-          'bad-request'
-        ];
-        const hasRetryableError = errorCodes.some((code: string) => retryableErrors.includes(code));
-        
-        // 特殊处理：如果是hostname不匹配但其他都正常，可能是开发环境问题
-        const hasHostnameError = errorCodes.includes('hostname-mismatch');
-        const isDevelopment = process.env.NODE_ENV === 'development';
-        
-        if (hasHostnameError && isDevelopment) {
-          console.log(`🔧 Development environment detected hostname mismatch, but allowing pass`);
-          return true;
-        }
-        
-        if (hasRetryableError && attempt < maxRetries) {
-          console.log(`⏳ Detected retryable error, retrying after ${2000 * attempt}ms...`);
-          await new Promise(resolve => setTimeout(resolve, 2000 * attempt));
-          continue;
-        }
-        
-        // 记录具体的错误信息
-        lastError = new Error(`Turnstile verification failed: ${errorCodes.join(', ')}`);
-      }
-
-      // 如果到这里说明验证失败且不可重试
-      break;
-
-    } catch (error) {
-      console.error(`❌ Turnstile verification network error (attempt ${attempt}):`, error);
-      lastError = error;
-      
-      // 如果不是最后一次尝试，等待后重试
-      if (attempt < maxRetries) {
-        console.log(`⏳ Network error, retrying after ${2000 * attempt}ms...`);
-        await new Promise(resolve => setTimeout(resolve, 2000 * attempt));
-        continue;
-      }
-    }
-  }
-
-  console.error(`❌ Turnstile verification final failure, attempted ${maxRetries} times:`, lastError);
-  return false;
-}
+import { isFluxKontextAction } from '@/lib/image-generation/utils';
+import {
+  getClientIpFromHeaders,
+  getRequiredCredits,
+  verifyTurnstileToken,
+  verboseLog,
+} from '@/lib/flux-kontext-request';
 
 export async function POST(request: NextRequest) {
   const startTime = Date.now();
@@ -154,9 +29,9 @@ export async function POST(request: NextRequest) {
     // 包装主要逻辑在Promise中
     const mainLogic = async () => {
       const body = await request.json();
-      console.log('📝 Request body received:', {
+      verboseLog('📝 Request body received:', {
         action: body.action,
-        prompt: body.prompt?.substring(0, 100) + '...',
+        promptLength: typeof body.prompt === 'string' ? body.prompt.length : 0,
         hasImages: !!(body.image_url || body.image_urls),
         timestamp: new Date().toISOString()
       });
@@ -231,39 +106,6 @@ export async function POST(request: NextRequest) {
         console.log('ℹ️ Content safety check disabled, relying on FAL API basic filtering');
       }
 
-      // 💰 检查积分余额 - 🔧 根据操作类型计算所需积分
-      const getRequiredCredits = (action: string): number => {
-        switch (action) {
-          // PRO系列：15积分
-          case 'text-to-image-pro':
-          case 'edit-image-pro':
-          case 'edit-multi-image-pro':
-            return 15
-          
-          // MAX系列：30积分
-          case 'text-to-image-max':
-          case 'edit-image-max':
-            return 30
-          
-          // 多图编辑MAX：45积分（30基础+15额外）
-          case 'edit-multi-image-max':
-            return 45
-          
-          // 其他模型
-          case 'text-to-image-schnell':
-            return 8
-          case 'text-to-image-dev':
-            return 12
-          case 'text-to-image-realism':
-          case 'text-to-image-anime':
-            return 20
-          
-          // 默认PRO积分
-          default:
-            return 15
-        }
-      }
-
       const requiredCredits = getRequiredCredits(body.action)
       console.log(`💰 Action ${body.action} requires ${requiredCredits} credits`)
       
@@ -309,7 +151,7 @@ export async function POST(request: NextRequest) {
         }
         
         if (requiresVerification) {
-          console.log(`🔍 Checking Turnstile token: ${body.turnstile_token ? 'present' : 'missing'}`);
+          verboseLog(`🔍 Checking Turnstile token: ${body.turnstile_token ? 'present' : 'missing'}`);
           
           if (!body.turnstile_token) {
             console.warn('❌ Turnstile verification failed: missing token');
@@ -323,14 +165,9 @@ export async function POST(request: NextRequest) {
             );
           }
 
-          // 获取客户端IP地址
-          const clientIP = request.headers.get("cf-connecting-ip") || 
-                          request.headers.get("x-forwarded-for") || 
-                          request.headers.get("x-real-ip") || 
-                          "unknown";
+          const clientIP = getClientIpFromHeaders(request.headers)
 
-          console.log(`🌐 Client IP: ${clientIP}`);
-          console.log(`🔑 Turnstile token (first 10 chars): ${body.turnstile_token.substring(0, 10)}...`);
+          verboseLog(`🌐 Turnstile verification IP detected: ${clientIP !== 'unknown'}`);
 
           try {
             const isValidToken = await verifyTurnstileToken(body.turnstile_token, clientIP);
@@ -348,8 +185,7 @@ export async function POST(request: NextRequest) {
                 { status: 400 }
               );
             }
-
-            console.log("✅ Turnstile verification passed, client IP:", clientIP);
+            verboseLog("✅ Turnstile verification passed");
           } catch (turnstileError) {
             console.error('❌ Turnstile verification error:', turnstileError);
             
@@ -392,9 +228,9 @@ export async function POST(request: NextRequest) {
 
       try {
         // 🎯 Calling FluxKontextService.${body.action} with parameters:
-        console.log(`🎯 Calling FluxKontextService.${body.action} with parameters:`, {
+        verboseLog(`🎯 Calling FluxKontextService.${body.action} with parameters:`, {
           action: body.action,
-          prompt: body.prompt?.substring(0, 100) + '...',
+          promptLength: typeof body.prompt === 'string' ? body.prompt.length : 0,
           hasImageUrl: !!body.image_url,
           hasImageUrls: !!body.image_urls,
           imageUrlsCount: body.image_urls?.length || 0,
@@ -406,10 +242,29 @@ export async function POST(request: NextRequest) {
           seed: body.seed
         });
 
-        // 🔧 添加详细的FAL API调用日志
-        console.log('📡 ===== 开始FAL API调用 =====')
-        console.log('📋 完整请求参数:', JSON.stringify({
+        if (!isFluxKontextAction(body.action)) {
+          throw new Error(`Unsupported action: ${body.action}`);
+        }
+
+        const providerName = FluxKontextService.getProviderName()
+
+        // 🔧 添加详细的 provider 调用日志
+        verboseLog('📡 ===== 开始图像 provider 调用 =====')
+        verboseLog('📋 Sanitized request parameters:', {
+          provider: providerName,
           action: body.action,
+          promptLength: typeof body.prompt === 'string' ? body.prompt.length : 0,
+          hasImageUrl: !!body.image_url,
+          imageUrlsCount: body.image_urls?.length || 0,
+          aspect_ratio: body.aspect_ratio,
+          guidance_scale: body.guidance_scale,
+          num_images: body.num_images,
+          safety_tolerance: body.safety_tolerance,
+          output_format: body.output_format,
+          seed: body.seed
+        })
+
+        result = await FluxKontextService.generateAction(body.action, {
           prompt: body.prompt,
           image_url: body.image_url,
           image_urls: body.image_urls,
@@ -418,171 +273,32 @@ export async function POST(request: NextRequest) {
           num_images: body.num_images,
           safety_tolerance: body.safety_tolerance,
           output_format: body.output_format,
-          seed: body.seed
-        }, null, 2))
+          seed: body.seed,
+        });
 
-        // 根据action类型调用相应的API
-        switch (body.action) {
-          case 'text-to-image-pro':
-            console.log('🎨 调用 textToImagePro')
-            result = await FluxKontextService.textToImagePro({
-              prompt: body.prompt,
-              aspect_ratio: body.aspect_ratio,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'text-to-image-max':
-            console.log('🎨 调用 textToImageMax')
-            result = await FluxKontextService.textToImageMax({
-              prompt: body.prompt,
-              aspect_ratio: body.aspect_ratio,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'text-to-image-schnell':
-            console.log('🎨 调用 textToImageSchnell')
-            result = await FluxKontextService.textToImageSchnell({
-              prompt: body.prompt,
-              aspect_ratio: body.aspect_ratio,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'text-to-image-dev':
-            console.log('🎨 调用 textToImageDev')
-            result = await FluxKontextService.textToImageDev({
-              prompt: body.prompt,
-              aspect_ratio: body.aspect_ratio,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'text-to-image-realism':
-            console.log('🎨 调用 textToImageRealism')
-            result = await FluxKontextService.textToImageRealism({
-              prompt: body.prompt,
-              aspect_ratio: body.aspect_ratio,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'text-to-image-anime':
-            console.log('🎨 调用 textToImageAnime')
-            result = await FluxKontextService.textToImageAnime({
-              prompt: body.prompt,
-              aspect_ratio: body.aspect_ratio,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'edit-image-pro':
-            console.log('✏️ 调用 editImagePro')
-            if (!body.image_url) {
-              throw new Error('image_url is required for edit-image-pro action');
-            }
-            result = await FluxKontextService.editImagePro({
-              prompt: body.prompt,
-              image_url: body.image_url,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'edit-image-max':
-            console.log('✏️ 调用 editImageMax')
-            if (!body.image_url) {
-              throw new Error('image_url is required for edit-image-max action');
-            }
-            result = await FluxKontextService.editImageMax({
-              prompt: body.prompt,
-              image_url: body.image_url,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'edit-multi-image-pro':
-            console.log('✏️ 调用 editMultiImagePro')
-            if (!body.image_urls || !Array.isArray(body.image_urls)) {
-              throw new Error('image_urls array is required for edit-multi-image-pro action');
-            }
-            result = await FluxKontextService.editMultiImagePro({
-              prompt: body.prompt,
-              image_urls: body.image_urls,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          case 'edit-multi-image-max':
-            console.log('✏️ 调用 editMultiImageMax')
-            if (!body.image_urls || !Array.isArray(body.image_urls)) {
-              throw new Error('image_urls array is required for edit-multi-image-max action');
-            }
-            result = await FluxKontextService.editMultiImageMax({
-              prompt: body.prompt,
-              image_urls: body.image_urls,
-              guidance_scale: body.guidance_scale,
-              num_images: body.num_images,
-              safety_tolerance: body.safety_tolerance,
-              output_format: body.output_format,
-              seed: body.seed
-            });
-            break;
-          default:
-            throw new Error(`Unsupported action: ${body.action}`);
-        }
-
-        console.log('📨 ===== FAL API响应接收 =====')
-        console.log('📊 FAL API原始响应分析:', {
+        console.log('📨 ===== Provider 响应接收 =====')
+        console.log('📊 Provider 原始响应分析:', {
+          provider: providerName,
           hasResult: !!result,
           resultType: typeof result,
           resultKeys: result ? Object.keys(result) : [],
           hasImages: !!result?.images,
           imagesCount: result?.images?.length || 0,
           hasError: !!result?.error,
-          errorMessage: result?.error || 'No error',
-          // 🔧 添加完整result对象用于调试
-          fullResult: JSON.stringify(result, null, 2).substring(0, 2000) + (JSON.stringify(result).length > 2000 ? '...' : '')
+          errorMessage: result?.error || 'No error'
         })
 
         // 🔧 增强结果验证和错误处理
         if (!result) {
-          console.error('❌ FAL API返回空结果')
-          throw new Error('FAL API returned null or undefined result');
+          console.error('❌ Provider 返回空结果')
+          throw new Error('Image provider returned null or undefined result');
         }
 
         // 🔧 检查是否有错误信息（使用类型断言处理可能的错误字段）
         const resultWithError = result as any;
         if (resultWithError.error) {
-          console.error('❌ FAL API返回错误:', resultWithError.error)
-          throw new Error(`FAL API error: ${resultWithError.error}`);
+          console.error('❌ Provider 返回错误:', resultWithError.error)
+          throw new Error(`Provider error: ${resultWithError.error}`);
         }
 
         // 🔧 检查images字段的各种可能位置
@@ -623,7 +339,7 @@ export async function POST(request: NextRequest) {
           
           if (!foundImages) {
             // 🔧 增强错误信息，特别针对图生图模式
-            let errorMessage = 'No images generated - FAL API returned empty or invalid images array.';
+            let errorMessage = 'No images generated - provider returned empty or invalid images array.';
             
             if (body.image_url || body.image_urls) {
               errorMessage += ' This may indicate an issue with image editing parameters or input image format.';
@@ -632,7 +348,7 @@ export async function POST(request: NextRequest) {
                 errorMessage += ` Note: aspect_ratio (${body.aspect_ratio}) in image editing mode may cause conflicts.`;
               }
             } else {
-              errorMessage += ' This may indicate a service issue, invalid parameters, or content policy violation.';
+              errorMessage += ' This may indicate a provider issue, invalid parameters, or content policy violation.';
             }
             
             console.error('❌ 未找到有效图像:', {
@@ -645,22 +361,21 @@ export async function POST(request: NextRequest) {
           }
         }
 
-        console.log(`✅ FAL API调用成功: ${result.images.length} 张图像生成完成`);
+        console.log(`✅ ${providerName} 调用成功: ${result.images.length} 张图像生成完成`);
         
         // 🔧 详细检查生成的图片信息
-        result.images.forEach((img: any, index: number) => {
-          console.log(`🖼️ 图像 ${index + 1} 详情:`, {
-            hasUrl: !!img.url,
-            url: img.url?.substring(0, 100) + '...',
-            urlLength: img.url?.length || 0,
-            width: img.width,
-            height: img.height,
-            contentType: img.content_type,
-            fileSize: img.file_size,
-            // 🔧 添加完整图像对象用于调试
-            fullImageObject: JSON.stringify(img, null, 2)
+        if (process.env.ENABLE_VERBOSE_LOGS === 'true' && process.env.NODE_ENV !== 'production') {
+          result.images.forEach((img: any, index: number) => {
+            console.log(`🖼️ 图像 ${index + 1} 详情:`, {
+              hasUrl: !!img.url,
+              urlLength: img.url?.length || 0,
+              width: img.width,
+              height: img.height,
+              contentType: img.content_type,
+              fileSize: img.file_size
+            })
           })
-        })
+        }
         
         // 🔧 检查生成的图片是否有效（检测黑色图片等问题）
         const validImages = [];
@@ -669,7 +384,7 @@ export async function POST(request: NextRequest) {
           let isValid = true;
           let invalidReason = '';
 
-          console.log(`🔍 验证图像 ${i + 1}...`)
+          verboseLog(`🔍 验证图像 ${i + 1}...`)
 
           // 基本URL检查
           if (!image.url || typeof image.url !== 'string') {
@@ -681,7 +396,7 @@ export async function POST(request: NextRequest) {
             invalidReason = 'URL does not start with http';
             console.warn(`⚠️ 图像 ${i + 1} URL格式错误:`, image.url)
           } else {
-            console.log(`✅ 图像 ${i + 1} URL有效:`, image.url.substring(0, 50) + '...')
+            verboseLog(`✅ 图像 ${i + 1} URL有效`)
           }
 
           if (isValid) {
@@ -697,7 +412,7 @@ export async function POST(request: NextRequest) {
           const errorDetails = {
             originalCount: result.images.length,
             action: body.action,
-            prompt: body.prompt?.substring(0, 100),
+            promptLength: typeof body.prompt === 'string' ? body.prompt.length : 0,
             hasImages: !!(body.image_url || body.image_urls),
             timestamp: new Date().toISOString()
           };
@@ -793,8 +508,7 @@ export async function POST(request: NextRequest) {
               const image = result.images[index];
               
               try {
-                console.log(`📤 Converting image ${index + 1}/${result.images.length} to R2...`);
-                console.log(`📋 Source FAL URL: ${image.url}`);
+                verboseLog(`📤 Converting image ${index + 1}/${result.images.length} to R2...`);
                 
                 const { FluxKontextService } = await import('@/lib/flux-kontext');
                 const r2Url = await FluxKontextService.saveGeneratedImageToR2(
@@ -802,12 +516,11 @@ export async function POST(request: NextRequest) {
                   `${body.prompt} (Image ${index + 1})`
                 );
                 
-                console.log(`✅ Image ${index + 1} converted to R2 successfully:`);
-                console.log(`📋 R2 URL: ${r2Url}`);
+                verboseLog(`✅ Image ${index + 1} converted to R2 successfully`);
                 
                 // 🔍 验证R2 URL可访问性
                 try {
-                  console.log(`🔍 Verifying R2 URL accessibility: ${r2Url}`);
+                  verboseLog(`🔍 Verifying R2 URL accessibility`);
                   const verifyResponse = await fetch(r2Url, {
                     method: 'HEAD',
                     headers: {
@@ -816,14 +529,12 @@ export async function POST(request: NextRequest) {
                     signal: AbortSignal.timeout(10000) // 10秒超时
                   });
 
-                  console.log(`📋 R2 URL verification result:`, {
-                    url: r2Url.substring(0, 80) + '...',
+                  verboseLog(`📋 R2 URL verification result:`, {
                     status: verifyResponse.status,
                     statusText: verifyResponse.statusText,
                     contentType: verifyResponse.headers.get('content-type'),
                     contentLength: verifyResponse.headers.get('content-length'),
-                    accessible: verifyResponse.ok,
-                    headers: Object.fromEntries(verifyResponse.headers.entries())
+                    accessible: verifyResponse.ok
                   });
 
                   if (!verifyResponse.ok) {
@@ -833,7 +544,6 @@ export async function POST(request: NextRequest) {
                   }
                 } catch (verifyError) {
                   console.error(`❌ R2 URL verification failed:`, {
-                    url: r2Url.substring(0, 80) + '...',
                     error: verifyError instanceof Error ? verifyError.message : verifyError
                   });
                 }
@@ -856,7 +566,7 @@ export async function POST(request: NextRequest) {
               } catch (r2Error) {
                 console.warn(`⚠️ Failed to convert image ${index + 1} to R2:`, {
                   error: r2Error instanceof Error ? r2Error.message : r2Error,
-                  sourceUrl: image.url?.substring(0, 50) + '...'
+                  hasSourceUrl: !!image.url
                 });
                 
                 // 如果R2转换失败，返回原始FAL URL
@@ -912,6 +622,7 @@ export async function POST(request: NextRequest) {
 
         const responseData: any = {
           success: true,
+          provider: providerName,
           data: processedResult,
           credits_remaining: creditResult.user?.creditsAfter || 0,
           safety_check: {
@@ -991,6 +702,10 @@ export async function POST(request: NextRequest) {
       timeoutPromise
     ]);
 
+    if (result instanceof Response) {
+      return result;
+    }
+
     return NextResponse.json(result);
 
   } catch (error) {
@@ -1032,6 +747,14 @@ export async function POST(request: NextRequest) {
 // 处理文件上传
 export async function PUT(request: NextRequest) {
   try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.email) {
+      return NextResponse.json(
+        { error: 'Authentication required' },
+        { status: 401 }
+      );
+    }
+
     const formData = await request.formData();
     const file = formData.get('file') as File;
 
@@ -1078,4 +801,4 @@ export async function PUT(request: NextRequest) {
       { status: 500 }
     );
   }
-} 
+}
